@@ -744,7 +744,7 @@ def _write_through_provider_state_to_global_root(
     See #48415.
     """
     try:
-        global_path = _guarded_global_root(auth_mod._global_auth_file_path())
+        global_path = _guarded_global_root(auth_mod._provider_fallback_auth_file_path(provider_id))
     except Exception:
         return
     if global_path is None:
@@ -781,7 +781,7 @@ def _profile_owns_pool_provider(provider: str) -> bool:
     """
     # Classic mode (profile == root) has no root fallback, so the answer is always "owns";
     # skip the per-call auth.json re-read on this hot load_pool path.
-    if auth_mod._global_auth_file_path() is None:
+    if auth_mod._provider_fallback_auth_file_path(provider) is None:
         return True
     try:
         auth_store = _load_auth_store()
@@ -790,14 +790,14 @@ def _profile_owns_pool_provider(provider: str) -> bool:
     return _store_owns_pool_provider(auth_store, provider)
 
 
-def _borrowed_single_use_pool_root() -> Optional[Path]:
+def _borrowed_single_use_pool_root(provider: str = "") -> Optional[Path]:
     """Global-root auth.json when persisting a BORROWED single-use pool, else None.
 
     ``None`` means "persist to the active store as usual": classic mode
     (profile == root), or the profile owns its own rows for this provider.
     """
     try:
-        return _guarded_global_root(_global_auth_file_path())
+        return _guarded_global_root(auth_mod._provider_fallback_auth_file_path(provider))
     except Exception:
         return None
 
@@ -876,7 +876,7 @@ def persist_pool_entries(
     (under the root lock); everything else goes to the active store.
     """
     if uses_single_use_refresh_grants(provider) and not _profile_owns_pool_provider(provider):
-        global_path = _borrowed_single_use_pool_root()
+        global_path = _borrowed_single_use_pool_root(provider)
         if global_path is not None:
             try:
                 return _update_root_pool_rows(
@@ -1413,7 +1413,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 if spent is not None and stored not in ("", spent, entry.refresh_token) and not (
                         _singleton_predates_entry(state, entry)):
                     return False
-                global_root = _global_auth_file_path()
+                global_root = auth_mod._provider_fallback_auth_file_path(self.provider)
                 is_from_root = bool(
                     source_path is not None and global_root is not None and _same_path(source_path, global_root)
                 )
@@ -1473,10 +1473,14 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # on the rules below; an unchanged one lets a late 401 take the bearer a sibling already rotated in memory.
         with self._refresh_locked(self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
-                synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
-                if synced is not entry and not force and not self._entry_needs_refresh(synced):
-                    return synced
-                return self._refresh_entry_impl(synced, force=force) if allow_post else None
+                # Serialize scoped borrowers on the owner while preserving upstream retry/CAS rules.
+                target = (None if _profile_owns_pool_provider(self.provider)
+                          else _borrowed_single_use_pool_root(self.provider))
+                with _auth_store_lock(timeout_seconds=self._single_use_refresh_lock_timeout(), target_path=target):
+                    synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
+                    if synced is not entry and not force and not self._entry_needs_refresh(synced):
+                        return synced
+                    return self._refresh_entry_impl(synced, force=force) if allow_post else None
             synced = self._sync_entry_from_pool_store(entry)
             # claude_code grants live in one ~/.claude/.credentials.json (or Keychain) every profile reads: take its
             # lock (inner, per ``_auth_store_lock``'s order) and re-read it; a POST a CLI rotation fails is retried once.

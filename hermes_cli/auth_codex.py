@@ -942,7 +942,7 @@ def _codex_pool_owner_store() -> Optional[Path]:
     Same owner rule as ``persist_pool_entries``: a profile with no Codex rows of its own
     borrows the global-root pool, so writes to those rows must land where they live."""
     from agent.credential_pool import _borrowed_single_use_pool_root, _profile_owns_pool_provider
-    return None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root()
+    return None if _profile_owns_pool_provider("openai-codex") else _borrowed_single_use_pool_root("openai-codex")
 
 
 def _rotate_expired_codex_pool_entry(entry: dict[str, Any]) -> Optional[str]:
@@ -991,7 +991,6 @@ def _probe_codex_pool_entry_quota_restored(entry: dict[str, Any]) -> Optional[bo
         token = entry["access_token"] = rotated
     if not token:
         return None
-    # The row keeps the canonical URL; a gateway key belongs to its route host (#121486).
     return _probe_codex_quota_restored(token, base_url=_codex_pool_route_base_url(entry.get("base_url")))
 
 
