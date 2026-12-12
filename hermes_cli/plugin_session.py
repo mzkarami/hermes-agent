@@ -6,7 +6,31 @@ and recorded working directory instead.
 """
 from __future__ import annotations
 
+import logging
 import os
+from typing import TypedDict
+
+logger = logging.getLogger(__name__)
+
+
+class AdmittedTurnSender(TypedDict):
+    """Versioned JSON value returned by :func:`admitted_turn_sender`."""
+
+    schema_version: int
+    platform: str
+    scope_id: str
+    sender_id: str
+    sender_id_alt: str
+    chat_id: str
+    chat_type: str
+    one_to_one: bool
+    thread_id: str
+    parent_chat_id: str
+    profile: str
+    session_id: str
+    owner_session_id: str
+    admission_id: str
+    claim_fence: dict[str, int]
 
 
 def _active_policy():
@@ -77,6 +101,84 @@ def turn_origin() -> str | None:
         return None
     from gateway.session_context import bound_turn_origin
     return bound_turn_origin()
+
+
+def admitted_turn_sender() -> AdmittedTurnSender | None:
+    """The admitted human sender of the running messaging turn, or ``None``.
+
+    This is the authorization-shaped counterpart to the informational session helpers: it returns
+    only inside a claimed :class:`hermes_scope.TurnScope`, only while the turn still has one sender,
+    and only after the live gateway rechecks that sender against its current intake policy.  The
+    snapshot carries the route and claim fence needed to bind a private operation to this exact
+    audience; callers must invoke it again immediately before releasing a result.
+
+    Under ``plugins.isolation: host`` use ``ctx.admitted_turn_sender()`` so the check runs in the
+    gateway process and in the calling hook's task-local context.
+    """
+    if _in_delegated_child() or fork_origin():
+        return None
+    from gateway.config import Platform
+    from gateway.platform_registry import registered_trait
+    from gateway.session_context import bound_external_admission, bound_session_env
+    from hermes_scope import Principal, TurnScope, current_scope
+
+    scope = current_scope()
+    if not isinstance(scope, TurnScope) or not isinstance(scope.actor, Principal):
+        return None
+    try:
+        event = bound_external_admission(_turn_authority())
+    except Exception:
+        logger.debug("Admitted turn sender claim recheck failed closed", exc_info=True)
+        return None
+    source = getattr(event, "source", None)
+    platform = getattr(source, "platform", None)
+    if source is None or platform in {None, Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}:
+        return None
+    if getattr(source, "is_bot", False) is True or registered_trait(platform, "trusted_inbound", False) is True:
+        return None
+
+    def text(value) -> str:
+        return str(value) if value is not None else ""
+
+    audience = {
+        "platform": text(getattr(platform, "value", platform)),
+        "chat_id": text(getattr(source, "chat_id", None)),
+        "chat_type": text(getattr(source, "chat_type", None)),
+        "thread_id": text(getattr(source, "thread_id", None)),
+        "user_id": text(getattr(source, "user_id", None)),
+        "user_id_alt": text(getattr(source, "user_id_alt", None)),
+        "scope_id": text(getattr(source, "scope_id", None)),
+        "parent_chat_id": text(getattr(source, "parent_chat_id", None)),
+        "profile": text(getattr(source, "profile", None)),
+    }
+    actor_id = bound_session_env("HERMES_SESSION_ACTOR_ID")
+    session_id = bound_session_env("HERMES_SESSION_ID")
+    if not actor_id or not audience["platform"] or not audience["chat_id"] or not session_id:
+        return None
+    if audience["user_id"] != actor_id:
+        return None
+    for name, value in audience.items():
+        if bound_session_env(f"HERMES_SESSION_{name.upper()}") != value:
+            return None
+    try:
+        from gateway.run import _gateway_runner_ref
+        runner = _gateway_runner_ref()
+        if runner is None or not runner._is_user_authorized_for_source(source):
+            return None
+    except Exception:
+        logger.debug("Admitted turn sender authorization recheck failed closed", exc_info=True)
+        return None
+    return {
+        "schema_version": 1,
+        "platform": audience["platform"], "scope_id": audience["scope_id"],
+        "sender_id": actor_id, "sender_id_alt": audience["user_id_alt"],
+        "chat_id": audience["chat_id"], "chat_type": audience["chat_type"],
+        "one_to_one": source.one_to_one is True and not source.shared_session and source.chat_type == "dm",
+        "thread_id": audience["thread_id"], "parent_chat_id": audience["parent_chat_id"],
+        "profile": audience["profile"], "session_id": session_id, "admission_id": scope.turn,
+        "owner_session_id": scope.session,
+        "claim_fence": {"epoch": scope.fence.epoch, "generation": scope.fence.generation},
+    }
 
 
 def webhook_delivery_platforms() -> tuple[str, ...] | None:

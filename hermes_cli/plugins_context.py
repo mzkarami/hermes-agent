@@ -24,6 +24,7 @@ from hermes_cli.plugins_registrars import register_scoped_provider, scoped_provi
 from hermes_cli.plugins_state import PluginState
 
 if TYPE_CHECKING:
+    from hermes_cli.plugin_session import AdmittedTurnSender
     from hermes_cli.plugins import PluginManager
 
 _UNSET = object()
@@ -460,6 +461,13 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         Under ``plugins.isolation: host`` this runs in the gateway, in the calling hook's context."""
         from hermes_cli.plugin_session import turn_origin
         return turn_origin()
+
+    def admitted_turn_sender(self) -> AdmittedTurnSender | None:
+        """The currently admitted human sender and bound audience of this messaging turn, or
+        ``None`` (``plugin_session.admitted_turn_sender``). Recheck immediately before releasing a
+        private result. Under ``plugins.isolation: host`` this runs in the gateway process."""
+        from hermes_cli.plugin_session import admitted_turn_sender
+        return admitted_turn_sender()
 
     def webhook_delivery_platforms(self) -> Optional[tuple[str, ...]]:
         """The targets the running webhook turn delivers to, ``()`` for a log-only route, ``None``

@@ -1251,6 +1251,70 @@ Hooks, tools and injected turns of every chat and every local session (CLI, TUI,
 - `ctx.session_surface()` names the calling session's client: `"cli"`, `"tui"`, `"desktop"`, `"acp"`, or the messaging platform (`"telegram"`, …); `""` outside a session.
 - `hermes_cli.plugin_session.session_client()` returns the client that created the calling local session, as it named itself on `session.create` (`{"name": "my-client", "version": "1.2.0"}`; `version` only when sent), or `None`: outside a session, for a messaging chat, and for a client that sent no name (the TUI, Desktop, the classic CLI and ACP send none today). Under `plugins.isolation: host` the plugin's process has no session context, so read `info["client"]` in a system prompt section instead. The name is a label the client chose, not an authentication: never grant anything, or skip a check, because of it.
 - `hermes_cli.plugin_session.turn_client()` (also `ctx.turn_client()`) returns the client that submitted the turn running now, as its connection announced itself (`{"name": "hermes-desktop", "version": "2.1.0", "kind": "desktop"}`; `version` and `kind` only when sent), or `None`: outside a turn, in a delegated child, for a client that announced nothing, and for a messaging, cron or other automation turn. `hermes_cli.plugin_session.session_viewers()` (also `ctx.session_viewers()`) lists the clients attached to the calling session right now, one dict per connection: `name` and `kind` (`None` when it announced nothing), `idle_seconds` since the user's last input there (`None` when none was seen), `basis` (`"system"`: the device's idle clock, `"page"`: input inside the Hermes window, `"input"`: only what the gateway saw itself) and `can_alert` (whether that client can get the user's attention itself; `None` while no report of that client counts for this session, and a report that leaves it out says `True`). It is `[]` when the calling code is bound to no session, in a delegated child, in a managed worker, and when the session is not live. `hermes_cli.plugin_session.active_clients()` (also `ctx.active_clients()`) lists every live client connection across the gateway process with the same dict shape (`name`, `kind`, `idle_seconds`, `basis`, `can_alert`), reading connection-level presence across all served profiles rather than only viewers attached to the calling session (deduplicated per transport; `[]` in a delegated child, in a managed worker, and outside a gateway process). `hermes_cli.plugin_session.turn_origin()` (also `ctx.turn_origin()`) names the Hermes producer of the turn running now, only where Hermes knows it: `"process_notification"` for a turn a background process's completion, watch match or liveness tick started, `"delegation_result"` for an async delegation's result re-entering its parent session, and `"kanban_wake"` for a turn a Kanban card's terminal event woke in its subscriber's session. It is `None` for every other turn, whoever started it: typed in a client (whether or not its connection announced itself), sent on a messaging chat, an API request, a Bot Chat delivery or `hermes peer dm`, a restart resuming an interrupted turn, a goal continuation, cron, `/loop` ticks and other automation wakes, a message a plugin injected, and a steer or interrupt text that runs as the next turn. It is `None` too outside a turn, in a delegated child, in a detached fork (a plugin fork, a side question or a background review: `fork_origin()` is not empty), in a managed worker and in a plugin's own slash command. Once a person's input joins the running turn (an accepted steer or redirect: Steer or `/steer` in a client, a steered or redirected chat message), it is `None` for the rest of that turn, since the reply now answers that person too; a steer that is refused changes nothing. More values may be added later, so compare against the ones you handle rather than testing for `None`. `turn_client()` is `None` both for a client that announced nothing and for a process or delegation wake; `turn_origin()` tells those two apart. Under `plugins.isolation: host` the two forms answer differently: the module-level `plugin_session.turn_client()` / `turn_origin()` / `session_viewers()` / `active_clients()` run in the plugin's own process, which has no gateway and no turn, so they always return `None` / `None` / `[]` / `[]` there, while `ctx.turn_client()` / `ctx.turn_origin()` / `ctx.session_viewers()` / `ctx.active_clients()` call back into the gateway with the calling hook's context and answer as they would in-process. Use the `ctx` form in a plugin that may run hosted; the module-level form answers only inside the gateway process. Both read the calling context, so they answer for the right session in turn hooks such as `post_llm_call` and `on_session_end`. In the plugin's own slash command no turn is running: `turn_client()` is `None` there, and `session_viewers()` answers for the session the command was typed in. A notification plugin uses them to skip a phone alert while the user is active at a computer. Detect them with `getattr(plugin_session, "turn_client", None)` (and `"turn_origin"` / `"active_clients"`, which are newer). Like `session_client()`, these are labels and reports the clients chose: never grant anything on them.
+- `hermes_cli.plugin_session.admitted_turn_sender()` (also `ctx.admitted_turn_sender()`) returns a versioned JSON object only for the single human sender of the currently claimed messaging admission. Hermes requires the process-local claimed-execution receipt, rejects internal/automation, bot, local/API/webhook and trusted-service events, binds every audience field to the pinned `SessionSource` and current session, then rechecks the source against the receiving transport profile's current authorization policy. It returns `None` if any proof, audience field or live check is missing or fails. Call it again immediately before releasing private output; a prior object is a snapshot, not a transferable grant. Under `plugins.isolation: host`, use the `ctx` form: the module-level form has no gateway task context in the child process.
+
+`admitted_turn_sender()` version 1 has this stable JSON Schema. Fields are additive only within a schema version; incompatible changes require a new `schema_version`.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hermes admitted turn sender v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "platform", "scope_id", "sender_id", "sender_id_alt",
+    "chat_id", "chat_type", "one_to_one", "thread_id", "parent_chat_id", "profile",
+    "session_id", "owner_session_id", "admission_id", "claim_fence"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "platform": {"type": "string", "minLength": 1},
+    "scope_id": {"type": "string"},
+    "sender_id": {"type": "string", "minLength": 1},
+    "sender_id_alt": {"type": "string"},
+    "chat_id": {"type": "string", "minLength": 1},
+    "chat_type": {"type": "string"},
+    "one_to_one": {"type": "boolean"},
+    "thread_id": {"type": "string"},
+    "parent_chat_id": {"type": "string"},
+    "profile": {"type": "string"},
+    "session_id": {"type": "string", "minLength": 1},
+    "owner_session_id": {"type": "string", "minLength": 1},
+    "admission_id": {"type": "string", "minLength": 1},
+    "claim_fence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["epoch", "generation"],
+      "properties": {
+        "epoch": {"type": "integer", "minimum": 0},
+        "generation": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}
+```
+
+The execution receipt is created only around a claimed native admission, not restored from JSON
+or inferred from `_gateway_accepted`. It is revoked when execution exits, including in copied
+contexts; the live ledger must still name the same started claim and fence. `owner_session_id`
+is the admission/compression root; `session_id` is the current physical transcript tip. Hermes
+checks both the lineage relationship and current route binding, rather than requiring identical IDs.
+
+For a private-DM consumer, require `one_to_one is True`, not merely `chat_type == "dm"`.
+Currently positive classification is supplied by Slack `channel_type="im"` and Teams
+`conversation_type="personal"`. Slack MPIM, Teams unknown/missing types, other platforms and
+older admissions without an explicit classification return `false`. A group turn may still
+return an admitted sender object; that does not make its audience private.
+
+**Consumer gates, not guarantees of this API:** keep personal provider tokens, OAuth state and
+device-flow secrets outside model-visible tool results, prompts, memory and learning; enforce
+personal grant ownership and read-only operations without falling back to or replacing a shared
+connection. `ctx.post_message` avoids immediate model-turn insertion but Slack history hydration
+can later reimport its body. Qualify an authenticated external handoff or history exclusion before
+sending secret-bearing device links/codes. Recheck the sender and exact destination at delivery and
+sanitize transport/provider errors. This sender capability does not implement credential confinement
+or history exclusion.
+
 - `hermes_cli.plugin_session.webhook_delivery_platforms()` (also `ctx.webhook_delivery_platforms()`) says where a turn a [webhook route](../messaging/webhooks.mdx) started already delivers its reply: the route's `deliver` target names, lower-cased, each once, in the route's order, such as `("push",)`, `("telegram",)` or `("github_comment",)`. A route that only logs (`deliver: log`) reads `()`. It is `None` for every turn no webhook route started, outside a turn, in a delegated child, in a detached fork (`fork_origin()` is not empty) and in a managed worker. A plugin rewrite of the event in `pre_gateway_dispatch` keeps it. It returns only target names, never secrets, chat ids, thread ids or the route's other delivery settings, so a platform plugin never has to read the webhook subscription file or another agent's config to learn it. A notification plugin uses it to skip its own alert when the webhook turn already delivers to its platform: `if "push" in (ctx.webhook_delivery_platforms() or ()): return`. As with `turn_origin()`, under `plugins.isolation: host` the module-level form always returns `None` in the plugin's own process; `ctx.webhook_delivery_platforms()` asks the gateway in the calling hook's context and answers as it would in-process.
 - `hermes_cli.plugin_session.session_source()` (also `ctx.session_source()`) returns the label the calling session was created with, its `source`: `"cli"`, `"tui"`, `"gui"` or `"acp"` for a chat opened in that client, `"tool"` for a run a third-party integration launched (`hermes chat --source tool`), `"oneshot"` for a finite `chat -q` / `-z` run. Any other non-empty value is a label Hermes gives a session it starts itself. It is a launch label, not proof that a person is waiting. `""` says only that no launch policy is bound, not who started the session: it is what you get outside a session, for a person's messaging chat turn (use `session_surface()` for the platform there) and for a cron run (use `ctx.current_cron_execution()` to recognize one). A delegated child reads its parent session's label. It reads only the running turn, never the process environment.
 - `hermes_cli.plugin_session.in_delegated_child()` (also `ctx.in_delegated_child()`) is `True` while the calling code runs for a `delegate_task` child, `False` otherwise. Pass `include_subprocesses=True` to also get `True` in a process a delegated child started, such as a terminal command it ran.

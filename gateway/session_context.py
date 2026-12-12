@@ -8,6 +8,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Iterator
 
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
@@ -232,6 +233,61 @@ def bound_turn_origin() -> str | None:
     managed worker, cron, the CLI or a plugin's slash command bind no event)."""
     event = _SESSION_TURN_EVENT.get()
     return event.turn_origin() if event is not None else None
+
+
+@dataclass
+class _ExternalAdmission:
+    authority: Any
+    ref: Any
+    row: dict
+    event: Any
+    active: bool = True
+
+
+_EXTERNAL_ADMISSION: ContextVar[_ExternalAdmission | None] = ContextVar("external_admission", default=None)
+
+
+@contextmanager
+def claimed_external_admission(authority, ref, row, event):
+    """Bind only at claimed native execution, never from a deserialized event flag.
+
+    Revocation is shared with copied contexts: a detached callback cannot replay a completed turn.
+    The ledger is checked by the reader too, so a cancelled/fenced claim loses authority immediately.
+    """
+    receipt = _ExternalAdmission(authority, ref, row, event)
+    native = 'native_text_v1' in row['payload'] and str(row.get('principal_id', '')).startswith('messaging:')
+    token = _EXTERNAL_ADMISSION.set(receipt if native and not event.internal else None)
+    try:
+        yield
+    finally:
+        receipt.active = False
+        _EXTERNAL_ADMISSION.reset(token)
+
+
+def bound_external_admission(authority) -> Any:
+    """Return this execution's external event only while its claim and physical target still match."""
+    from hermes_scope import TurnScope, current_scope
+
+    receipt, event, scope = _EXTERNAL_ADMISSION.get(), _SESSION_TURN_EVENT.get(), current_scope()
+    if (receipt is None or not receipt.active or receipt.authority is not authority
+            or event is not receipt.event or event.internal or not isinstance(scope, TurnScope)):
+        return None
+    row, ref = receipt.row, receipt.ref
+    if (scope.session != ref.session_id or scope.turn != row['admission_id']
+            or scope.fence.epoch != authority.epoch or scope.fence.epoch != row['owner_epoch']
+            or scope.fence.generation != row['generation']):
+        return None
+    record = authority.persistence.admissions.get(admission_id=scope.turn)
+    if (record is None or record.status != 'started' or record.owner_epoch != scope.fence.epoch
+            or record.generation != scope.fence.generation or record.target_session_id != scope.session):
+        return None
+    session_id = bound_session_env('HERMES_SESSION_ID')
+    live = authority.sessions.get(scope.session)
+    if (live is None or live.route != bound_session_key()
+            or authority.logical_owner(session_id) != scope.session
+            or authority.physical_target(ref) != session_id):
+        return None
+    return event
 
 
 def bound_webhook_delivery_platforms() -> tuple[str, ...] | None:

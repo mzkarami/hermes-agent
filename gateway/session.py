@@ -103,6 +103,9 @@ class SessionSource:
     # The adapter declares this chat's session shared by every participant even though the
     # sender id is kept (Telegram observe mode: commands keep user_id for slash access checks).
     shared_session: bool = False
+    # Positive adapter classification, not a synonym for chat_type=dm (Slack MPIM, unknown Teams).
+    # Routing data only; authority comes from the claimed native admission, never this wire field.
+    one_to_one: bool = False
     # Wire-INVISIBLE trust signal (never in to_dict/from_dict, so a peer cannot forge it): came
     # over the authenticated relay WebSocket. ``platform`` is the UNDERLYING platform, not
     # ``relay``, so authz must key upstream trust off THIS flag.
@@ -159,11 +162,13 @@ class SessionSource:
         _optional(self._OPTIONAL_TAIL)
         if self.shared_session:
             d["shared_session"] = True
+        if self.one_to_one is True:
+            d["one_to_one"] = True
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionSource":
-        plain = {
+        plain: dict[str, Any] = {
             name: data.get(name)
             for name in cls._ALWAYS_FIELDS[1:] + cls._OPTIONAL_PRE_SCOPE + cls._OPTIONAL_POST_SCOPE + cls._OPTIONAL_TAIL
             if name != "chat_type"
@@ -173,7 +178,8 @@ class SessionSource:
             chat_type=data.get("chat_type", "dm"),
             scope_id=data.get("scope_id", data.get("guild_id")),
             auto_thread_created=bool(data.get("auto_thread_created", False)),
-            shared_session=bool(data.get("shared_session", False)), **plain,
+            shared_session=bool(data.get("shared_session", False)),
+            one_to_one=data.get("one_to_one") is True, **plain,
         )
 
 
